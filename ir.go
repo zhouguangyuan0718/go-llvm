@@ -16,6 +16,7 @@ package llvm
 #include "llvm-c/Core.h"
 #include "llvm-c/Comdat.h"
 #include "IRBindings.h"
+#include "deprecated.h"
 #include <stdlib.h>
 */
 import "C"
@@ -129,14 +130,15 @@ func llvmMetadataRefs(mds []Metadata) (*C.LLVMMetadataRef, C.unsigned) {
 
 //-------------------------------------------------------------------------
 // llvm.Opcode
+// Br / UncondBr / CondBr are version-gated; see branch_*.go.
 //-------------------------------------------------------------------------
 
 const (
 	Ret         Opcode = C.LLVMRet
-	Br          Opcode = C.LLVMBr
 	Switch      Opcode = C.LLVMSwitch
 	IndirectBr  Opcode = C.LLVMIndirectBr
 	Invoke      Opcode = C.LLVMInvoke
+	CallBr      Opcode = C.LLVMCallBr
 	Unreachable Opcode = C.LLVMUnreachable
 
 	// Standard Binary Operators
@@ -368,7 +370,7 @@ const (
 //-------------------------------------------------------------------------
 
 func NewContext() Context    { return Context{C.LLVMContextCreate()} }
-func GlobalContext() Context { return Context{C.LLVMGetGlobalContext()} }
+func GlobalContext() Context { return Context{C.LLVMGetGlobalContext_wrap()} }
 func (c Context) Dispose()   { C.LLVMContextDispose(c.C) }
 
 func (c Context) MDKindID(name string) (id int) {
@@ -379,10 +381,7 @@ func (c Context) MDKindID(name string) (id int) {
 }
 
 func MDKindID(name string) (id int) {
-	cname := C.CString(name)
-	defer C.free(unsafe.Pointer(cname))
-	id = int(C.LLVMGetMDKindID(cname, C.unsigned(len(name))))
-	return
+	return GlobalContext().MDKindID(name)
 }
 
 func LookupIntrinsicID(name string) (id int) {
@@ -410,6 +409,27 @@ func (c Context) CreateEnumAttribute(kind uint, val uint64) (a Attribute) {
 
 func (c Context) CreateTypeAttribute(kind uint, t Type) (a Attribute) {
 	a.C = C.LLVMCreateTypeAttribute(c.C, C.unsigned(kind), t.C)
+	return
+}
+
+// CreateConstantRangeAttribute creates a constant-range attribute such as
+// "range". Bounds are unsigned words in least-significant-word-first order;
+// each slice must contain exactly ceil(numBits/64) words and numBits must be
+// positive. Invalid widths or word counts panic. On LLVM before 19, which does
+// not support constant-range attributes, it returns a nil Attribute.
+func (c Context) CreateConstantRangeAttribute(kind uint, numBits int, lowerWords, upperWords []uint64) (a Attribute) {
+	if numBits <= 0 || uint64(numBits) > uint64(^uint32(0)) {
+		panic("llvm: invalid constant range bit width")
+	}
+	nwords := numBits / 64
+	if numBits%64 != 0 {
+		nwords++
+	}
+	if len(lowerWords) != nwords || len(upperWords) != nwords {
+		panic("llvm: constant range bounds have incorrect word counts")
+	}
+	a.C = C.LLVMGoCreateConstantRangeAttribute(c.C, C.unsigned(kind), C.unsigned(numBits),
+		(*C.uint64_t)(unsafe.Pointer(&lowerWords[0])), (*C.uint64_t)(unsafe.Pointer(&upperWords[0])))
 	return
 }
 
@@ -646,14 +666,7 @@ func (c Context) StructType(elementTypes []Type, packed bool) (t Type) {
 }
 
 func StructType(elementTypes []Type, packed bool) (t Type) {
-	var pt *C.LLVMTypeRef
-	var ptlen C.unsigned
-	if len(elementTypes) > 0 {
-		pt = llvmTypeRefPtr(&elementTypes[0])
-		ptlen = C.unsigned(len(elementTypes))
-	}
-	t.C = C.LLVMStructType(pt, ptlen, boolToLLVMBool(packed))
-	return
+	return GlobalContext().StructType(elementTypes, packed)
 }
 
 func (c Context) StructCreateNamed(name string) (t Type) {
@@ -678,6 +691,7 @@ func (t Type) StructSetBody(elementTypes []Type, packed bool) {
 }
 
 func (t Type) IsStructPacked() bool         { return C.LLVMIsPackedStruct(t.C) != 0 }
+func (t Type) IsStructOpaque() bool         { return C.LLVMIsOpaqueStruct(t.C) != 0 }
 func (t Type) StructElementTypesCount() int { return int(C.LLVMCountStructElementTypes(t.C)) }
 func (t Type) StructElementTypes() []Type {
 	out := make([]Type, t.StructElementTypesCount())
@@ -793,7 +807,6 @@ func (v Value) IsAPHINode() (rv Value)             { rv.C = C.LLVMIsAPHINode(v.C
 func (v Value) IsASelectInst() (rv Value)          { rv.C = C.LLVMIsASelectInst(v.C); return }
 func (v Value) IsAShuffleVectorInst() (rv Value)   { rv.C = C.LLVMIsAShuffleVectorInst(v.C); return }
 func (v Value) IsAStoreInst() (rv Value)           { rv.C = C.LLVMIsAStoreInst(v.C); return }
-func (v Value) IsABranchInst() (rv Value)          { rv.C = C.LLVMIsABranchInst(v.C); return }
 func (v Value) IsAInvokeInst() (rv Value)          { rv.C = C.LLVMIsAInvokeInst(v.C); return }
 func (v Value) IsAReturnInst() (rv Value)          { rv.C = C.LLVMIsAReturnInst(v.C); return }
 func (v Value) IsASwitchInst() (rv Value)          { rv.C = C.LLVMIsASwitchInst(v.C); return }
@@ -826,7 +839,10 @@ func (u Use) UsedValue() (v Value) { v.C = C.LLVMGetUsedValue(u.C); return }
 // Operations on Users
 func (v Value) Operand(i int) (rv Value)   { rv.C = C.LLVMGetOperand(v.C, C.unsigned(i)); return }
 func (v Value) SetOperand(i int, op Value) { C.LLVMSetOperand(v.C, C.unsigned(i), op.C) }
-func (v Value) OperandsCount() int         { return int(C.LLVMGetNumOperands(v.C)) }
+
+// OperandUse returns the use at an operand index, including call operands.
+func (v Value) OperandUse(i int) (u Use) { u.C = C.LLVMGetOperandUse(v.C, C.unsigned(i)); return }
+func (v Value) OperandsCount() int       { return int(C.LLVMGetNumOperands(v.C)) }
 
 // Operations on terminator instructions (br, switch, etc). Unlike operands,
 // the number and meaning of successors has been stable across LLVM versions,
@@ -891,9 +907,12 @@ func (c Context) MetadataAsValue(md Metadata) (v Value) {
 }
 
 // Operations on scalar constants
+
+// ConstInt truncates n to the integer type's width. For types wider than 64
+// bits, signExtend selects sign extension of int64(n) instead of zero extension.
 func ConstInt(t Type, n uint64, signExtend bool) (v Value) {
-	v.C = C.LLVMConstInt(t.C,
-		C.ulonglong(n),
+	v.C = C.LLVMGoConstInt(t.C,
+		C.uint64_t(n),
 		boolToLLVMBool(signExtend))
 	return
 }
@@ -912,6 +931,37 @@ func ConstFloatFromString(t Type, str string) (v Value) {
 	defer C.free(unsafe.Pointer(cstr))
 	v.C = C.LLVMConstRealOfString(t.C, cstr)
 	return
+}
+
+// ConstFloatFromBits constructs a scalar floating-point constant without rounding
+// through float64. words holds the raw representation, least significant word
+// first, independently of host byte order. Its length must be ceil(bitWidth/64),
+// and unused high bits in the final word must be zero. It panics for an invalid
+// type or representation. For ppc_fp128, the first word is the leading double
+// and the second word is the trailing double, as in LLVM's APFloat representation.
+func ConstFloatFromBits(t Type, words []uint64) (v Value) {
+	var data *C.uint64_t
+	if len(words) != 0 {
+		data = (*C.uint64_t)(unsafe.Pointer(&words[0]))
+	}
+	v.C = C.LLVMGoConstFPFromBits(t.C, data, C.uint(len(words)))
+	if v.IsNil() {
+		panic("llvm: invalid floating-point type or bit representation")
+	}
+	return
+}
+
+// FloatBits returns a copy of a scalar floating-point constant's raw APFloat
+// representation in least-significant-word-first order. Unused high bits in the
+// final word are zero. It panics if v is not a scalar floating-point constant.
+func (v Value) FloatBits() []uint64 {
+	n := C.LLVMGoConstFPGetBits(v.C, nil)
+	if n == 0 {
+		panic("llvm: FloatBits requires a scalar floating-point constant")
+	}
+	words := make([]uint64, int(n))
+	C.LLVMGoConstFPGetBits(v.C, (*C.uint64_t)(unsafe.Pointer(&words[0])))
+	return words
 }
 
 func (v Value) ZExtValue() uint64 { return uint64(C.LLVMConstIntGetZExtValue(v.C)) }
@@ -942,11 +992,7 @@ func ConstNamedStruct(t Type, constVals []Value) (v Value) {
 	return
 }
 func ConstString(str string, addnull bool) (v Value) {
-	cstr := C.CString(str)
-	defer C.free(unsafe.Pointer(cstr))
-	v.C = C.LLVMConstString(cstr,
-		C.unsigned(len(str)), boolToLLVMBool(!addnull))
-	return
+	return GlobalContext().ConstString(str, addnull)
 }
 func ConstArray(t Type, constVals []Value) (v Value) {
 	ptr, nvals := llvmValueRefs(constVals)
@@ -954,9 +1000,7 @@ func ConstArray(t Type, constVals []Value) (v Value) {
 	return
 }
 func ConstStruct(constVals []Value, packed bool) (v Value) {
-	ptr, nvals := llvmValueRefs(constVals)
-	v.C = C.LLVMConstStruct(ptr, nvals, boolToLLVMBool(packed))
-	return
+	return GlobalContext().ConstStruct(constVals, packed)
 }
 func ConstVector(scalarConstVals []Value, packed bool) (v Value) {
 	ptr, nvals := llvmValueRefs(scalarConstVals)
@@ -1221,6 +1265,16 @@ func (v Value) SetPersonality(p Value) {
 	C.LLVMSetPersonalityFn(v.C, p.C)
 }
 
+// CopyFunctionProperties replaces linkage, calling convention, alignment and
+// other function/global properties from a function in the same module. Absent
+// source properties are cleared. It preserves all of v's attributes, including
+// function attributes, so ABI rewrites can remap them independently. Bodies
+// and metadata attachments are not copied. It returns false without modifying
+// v for nil values, non-functions or functions in different modules.
+func (v Value) CopyFunctionProperties(from Value) bool {
+	return C.LLVMGoCopyFunctionProperties(v.C, from.C) != 0
+}
+
 // Operations on parameters
 func (v Value) ParamsCount() int { return int(C.LLVMCountParams(v.C)) }
 func (v Value) Params() []Value {
@@ -1282,16 +1336,10 @@ func (c Context) InsertBasicBlock(ref BasicBlock, name string) (bb BasicBlock) {
 	return
 }
 func AddBasicBlock(f Value, name string) (bb BasicBlock) {
-	cname := C.CString(name)
-	defer C.free(unsafe.Pointer(cname))
-	bb.C = C.LLVMAppendBasicBlock(f.C, cname)
-	return
+	return GlobalContext().AddBasicBlock(f, name)
 }
 func InsertBasicBlock(ref BasicBlock, name string) (bb BasicBlock) {
-	cname := C.CString(name)
-	defer C.free(unsafe.Pointer(cname))
-	bb.C = C.LLVMInsertBasicBlock(ref.C, cname)
-	return
+	return GlobalContext().InsertBasicBlock(ref, name)
 }
 func AppendExistingBasicBlock(f Value, bb BasicBlock) {
 	C.LLVMAppendExistingBasicBlock(f.C, bb.C)
@@ -1314,6 +1362,11 @@ func NextInstruction(v Value) (rv Value)           { rv.C = C.LLVMGetNextInstruc
 func PrevInstruction(v Value) (rv Value)           { rv.C = C.LLVMGetPreviousInstruction(v.C); return }
 
 // Operations on call sites
+
+// ArgOperandsCount returns the number of arguments of a call, invoke or callbr.
+// Operand bundles, the called value and successor blocks are not arguments.
+func (v Value) ArgOperandsCount() int { return int(C.LLVMGetNumArgOperands(v.C)) }
+
 func (v Value) SetInstructionCallConv(cc CallConv) {
 	C.LLVMSetInstructionCallConv(v.C, C.unsigned(cc))
 }

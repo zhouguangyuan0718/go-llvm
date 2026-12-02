@@ -33,7 +33,19 @@ struct LLVMDebugLocMetadata{
     LLVMMetadataRef InlinedAt;
 };
 
+LLVMValueRef LLVMGoConstInt(LLVMTypeRef Ty, uint64_t Value, LLVMBool SignExtend);
+
+LLVMValueRef LLVMGoConstFPFromBits(LLVMTypeRef Ty, const uint64_t *Words,
+                                 unsigned NumWords);
+unsigned LLVMGoConstFPGetBits(LLVMValueRef Val, uint64_t *Words);
+
+LLVMBool LLVMGoCopyFunctionProperties(LLVMValueRef To, LLVMValueRef From);
+
 LLVMMetadataRef LLVMConstantAsMetadata(LLVMValueRef Val);
+
+LLVMAttributeRef LLVMGoCreateConstantRangeAttribute(
+    LLVMContextRef C, unsigned KindID, unsigned NumBits,
+    const uint64_t *LowerWords, const uint64_t *UpperWords);
 
 LLVMMetadataRef LLVMMDString2(LLVMContextRef C, const char *Str, unsigned SLen);
 LLVMMetadataRef LLVMMDNode2(LLVMContextRef C, LLVMMetadataRef *MDs,

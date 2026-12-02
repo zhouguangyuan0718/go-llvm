@@ -1,4 +1,5 @@
 //go:build !byollvm && llvm21
+// +build !byollvm,llvm21
 
 package llvm
 
@@ -14,6 +15,8 @@ package llvm
 // #cgo linux        CPPFLAGS: -I/usr/include/llvm-21 -I/usr/include/llvm-c-21 -D_GNU_SOURCE -D__STDC_CONSTANT_MACROS -D__STDC_FORMAT_MACROS -D__STDC_LIMIT_MACROS
 // #cgo linux        CXXFLAGS: -std=c++17
 // #cgo linux        LDFLAGS: -L/usr/lib/llvm-21/lib -lLLVM-21
+// #cgo windows      pkg-config: llvm-21
+// #cgo windows      CXXFLAGS: -std=c++17
 import "C"
 
 type run_build_sh int
